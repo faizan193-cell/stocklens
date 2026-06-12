@@ -37,7 +37,7 @@ def extract_statement(df, row_defs):
             rows.append({"label": label, "values": [None] * len(headers)})
     return {"headers": headers, "rows": rows}
 
-def build_payload(ticker_str):
+def build_payload(ticker_str, slim=False):
     t = yf.Ticker(ticker_str)
     info = t.info or {}
 
@@ -124,13 +124,14 @@ def build_payload(ticker_str):
         "debtEq":        safe(info.get("debtToEquity", 0)) / 100 if info.get("debtToEquity") else None,
         "currentRatio":  safe(info.get("currentRatio")),
         "fcfMargin":     fcf_margin,
-        "income_stmt":   income_stmt,
-        "balance_sheet": balance_sheet,
-        "cash_flow":     cash_flow,
         "sharesOutstanding": safe(info.get("sharesOutstanding")),
         "totalCash":         safe(info.get("totalCash") or info.get("cash")),
         "totalDebt":         safe(info.get("totalDebt")),
     }
+    if not slim:
+        payload["income_stmt"]   = income_stmt
+        payload["balance_sheet"] = balance_sheet
+        payload["cash_flow"]     = cash_flow
     return payload
 
 class Handler(BaseHTTPRequestHandler):
@@ -144,37 +145,69 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
+
+        # Health check
         if parsed.path == "/":
             body = b'{"status":"StockLens server is running"}'
             self.send_response(200); self._cors()
             self.send_header("Content-Type","application/json")
             self.end_headers(); self.wfile.write(body); return
-        if parsed.path != "/quote":
-            self.send_response(404); self._cors(); self.end_headers()
-            self.wfile.write(b'{"error":"Not found"}'); return
-        ticker = params.get("ticker", [None])[0]
-        if not ticker:
-            self.send_response(400); self._cors(); self.end_headers()
-            self.wfile.write(b'{"error":"Missing ticker"}'); return
-        try:
-            print(f"[StockLens] Fetching {ticker.upper()} ...")
-            data = build_payload(ticker.upper())
-            body = json.dumps(data).encode()
+
+        # Single ticker quote
+        if parsed.path == "/quote":
+            ticker = params.get("ticker", [None])[0]
+            if not ticker:
+                self.send_response(400); self._cors(); self.end_headers()
+                self.wfile.write(b'{"error":"Missing ticker"}'); return
+            try:
+                print(f"[StockLens] Fetching {ticker.upper()} ...")
+                data = build_payload(ticker.upper())
+                body = json.dumps(data).encode()
+                self.send_response(200)
+                self._cors()
+                self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",len(body))
+                self.end_headers()
+                self.wfile.write(body)
+                print(f"[StockLens] OK — {data.get('name')}")
+            except Exception as e:
+                err = json.dumps({"error": str(e)}).encode()
+                self.send_response(500)
+                self._cors()
+                self.send_header("Content-Type","application/json")
+                self.end_headers()
+                self.wfile.write(err)
+                print(f"[StockLens] Error: {e}")
+            return
+
+        # Batch screen — lightweight, no statements
+        if parsed.path == "/screen":
+            tickers_param = params.get("tickers", [None])[0]
+            if not tickers_param:
+                self.send_response(400); self._cors(); self.end_headers()
+                self.wfile.write(b'{"error":"Missing tickers"}'); return
+            tickers = [t.strip().upper() for t in tickers_param.split(",") if t.strip()][:10]
+            results = []
+            for ticker in tickers:
+                try:
+                    print(f"[StockLens] Screening {ticker} ...")
+                    data = build_payload(ticker, slim=True)
+                    data['ticker'] = ticker
+                    results.append(data)
+                except Exception as e:
+                    results.append({'ticker': ticker, 'name': ticker, 'error': str(e)})
+                    print(f"[StockLens] Screen error {ticker}: {e}")
+            body = json.dumps(results).encode()
             self.send_response(200)
             self._cors()
             self.send_header("Content-Type","application/json")
             self.send_header("Content-Length",len(body))
             self.end_headers()
             self.wfile.write(body)
-            print(f"[StockLens] OK — {data.get('name')}")
-        except Exception as e:
-            err = json.dumps({"error": str(e)}).encode()
-            self.send_response(500)
-            self._cors()
-            self.send_header("Content-Type","application/json")
-            self.end_headers()
-            self.wfile.write(err)
-            print(f"[StockLens] Error: {e}")
+            return
+
+        self.send_response(404); self._cors(); self.end_headers()
+        self.wfile.write(b'{"error":"Not found"}')
 
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin","*")
