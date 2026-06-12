@@ -88,6 +88,13 @@ def build_payload(ticker_str, slim=False):
                 if idx < len(vals): return vals[idx]
         return None
 
+    def stmt_val(stmt, label):
+        for row in stmt["rows"]:
+            if row["label"] == label:
+                vals = [v for v in row["values"] if v is not None]
+                return vals[0] if vals else None
+        return None
+
     rev0, rev1, rev3 = rev(0), rev(1), rev(3)
     fcf0, fcf1 = fcf_val(0), fcf_val(1)
 
@@ -96,6 +103,24 @@ def build_payload(ticker_str, slim=False):
     fcf_growth = round((fcf0 - fcf1) / abs(fcf1) * 100, 2) if fcf0 and fcf1 else None
     fcf_margin = round(fcf0 / rev0 * 100, 2) if fcf0 and rev0 else None
     eps_growth = pct(info.get("earningsGrowth")) if info.get("earningsGrowth") else None
+
+    # Buffett-Lynch fields
+    market_cap   = safe(info.get("marketCap"))
+    insider_pct  = pct(info.get("heldPercentInsiders"))
+    inst_pct     = pct(info.get("heldPercentInstitutions"))
+
+    op_inc   = stmt_val(income_stmt, "Operating Income")
+    eq_val   = stmt_val(balance_sheet, "Stockholders' Equity")
+    debt_val = stmt_val(balance_sheet, "Total Debt")
+    cash_bs  = stmt_val(balance_sheet, "Cash & Equivalents")
+    tax_rate = safe(info.get("effectiveTaxRate")) or 0.21
+    roic = None
+    if op_inc and eq_val:
+        invested_capital = (eq_val or 0) + (debt_val or 0) - (cash_bs or 0)
+        if invested_capital > 0:
+            roic = round(op_inc * (1 - tax_rate) / invested_capital * 100, 2)
+
+    fcf_yield = round(fcf0 / market_cap * 100, 2) if fcf0 and market_cap and market_cap > 0 else None
 
     payload = {
         "name":     info.get("longName") or info.get("shortName") or ticker_str,
@@ -127,6 +152,12 @@ def build_payload(ticker_str, slim=False):
         "sharesOutstanding": safe(info.get("sharesOutstanding")),
         "totalCash":         safe(info.get("totalCash") or info.get("cash")),
         "totalDebt":         safe(info.get("totalDebt")),
+        # Buffett-Lynch
+        "marketCap":         market_cap,
+        "insiderOwnership":  insider_pct,
+        "instOwnership":     inst_pct,
+        "roic":              roic,
+        "fcfYield":          fcf_yield,
     }
     if not slim:
         payload["income_stmt"]   = income_stmt
@@ -146,14 +177,12 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
 
-        # Health check
         if parsed.path == "/":
             body = b'{"status":"StockLens server is running"}'
             self.send_response(200); self._cors()
             self.send_header("Content-Type","application/json")
             self.end_headers(); self.wfile.write(body); return
 
-        # Single ticker quote
         if parsed.path == "/quote":
             ticker = params.get("ticker", [None])[0]
             if not ticker:
@@ -163,24 +192,19 @@ class Handler(BaseHTTPRequestHandler):
                 print(f"[StockLens] Fetching {ticker.upper()} ...")
                 data = build_payload(ticker.upper())
                 body = json.dumps(data).encode()
-                self.send_response(200)
-                self._cors()
+                self.send_response(200); self._cors()
                 self.send_header("Content-Type","application/json")
                 self.send_header("Content-Length",len(body))
-                self.end_headers()
-                self.wfile.write(body)
+                self.end_headers(); self.wfile.write(body)
                 print(f"[StockLens] OK — {data.get('name')}")
             except Exception as e:
                 err = json.dumps({"error": str(e)}).encode()
-                self.send_response(500)
-                self._cors()
+                self.send_response(500); self._cors()
                 self.send_header("Content-Type","application/json")
-                self.end_headers()
-                self.wfile.write(err)
+                self.end_headers(); self.wfile.write(err)
                 print(f"[StockLens] Error: {e}")
             return
 
-        # Batch screen — lightweight, no statements
         if parsed.path == "/screen":
             tickers_param = params.get("tickers", [None])[0]
             if not tickers_param:
@@ -198,12 +222,10 @@ class Handler(BaseHTTPRequestHandler):
                     results.append({'ticker': ticker, 'name': ticker, 'error': str(e)})
                     print(f"[StockLens] Screen error {ticker}: {e}")
             body = json.dumps(results).encode()
-            self.send_response(200)
-            self._cors()
+            self.send_response(200); self._cors()
             self.send_header("Content-Type","application/json")
             self.send_header("Content-Length",len(body))
-            self.end_headers()
-            self.wfile.write(body)
+            self.end_headers(); self.wfile.write(body)
             return
 
         self.send_response(404); self._cors(); self.end_headers()
