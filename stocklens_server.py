@@ -186,7 +186,7 @@ class Handler(BaseHTTPRequestHandler):
             if not tickers_param:
                 self.send_response(400); self._cors(); self.end_headers()
                 self.wfile.write(b'{"error":"Missing tickers"}'); return
-            tickers = [t.strip().upper() for t in tickers_param.split(",") if t.strip()][:10]
+            tickers = [t.strip().upper() for t in tickers_param.split(",") if t.strip()][:15]
             results = []
             for ticker in tickers:
                 try:
